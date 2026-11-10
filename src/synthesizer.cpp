@@ -1,10 +1,12 @@
 #include "../include/synthesizer.h"
 
 #include "../include/utilities.h"
-#include "../include/delta.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 #undef min
 #undef max
@@ -255,6 +257,32 @@ void Synthesizer::renderAudio() {
     m_cv0.notify_one();
 }
 
+void Synthesizer::renderAudioOffline(std::vector<float> &target) {
+    assert(m_thread == nullptr);
+
+    std::unique_lock<std::mutex> lk0(m_lock0);
+
+    const int n = (int)m_inputChannels[0].data.size();
+    for (int i = 0; i < m_inputChannelCount; ++i) {
+        m_inputChannels[i].data.read(n, m_inputChannels[i].transferBuffer);
+    }
+
+    m_inputSamplesRead = n;
+    m_processed = true;
+
+    lk0.unlock();
+
+    for (int i = 0; i < m_inputChannelCount; ++i) {
+        m_filters[i].airNoiseLowPass.setCutoffFrequency(
+            static_cast<float>(m_audioParameters.airNoiseFrequencyCutoff), m_audioSampleRate);
+        m_filters[i].jitterFilter.setJitterScale(m_audioParameters.inputSampleNoise);
+    }
+
+    for (int i = 0; i < n; ++i) {
+        target.push_back(renderAudioSample(i));
+    }
+}
+
 double Synthesizer::getLatency() const {
     return (double)m_latency / m_audioSampleRate;
 }
@@ -278,7 +306,7 @@ void Synthesizer::setInputSampleRate(double sampleRate) {
     }
 }
 
-int16_t Synthesizer::renderAudio(int inputSample) {
+float Synthesizer::renderAudioSample(int inputSample) {
     const float airNoise = m_audioParameters.airNoise;
     const float dF_F_mix = m_audioParameters.dF_F_mix;
     const float convAmount = m_audioParameters.convolution;
@@ -318,8 +346,11 @@ int16_t Synthesizer::renderAudio(int inputSample) {
     signal = m_antialiasing.fast_f(signal);
 
     m_levelingFilter.p_target = m_audioParameters.levelerTarget;
-    const float v_leveled = m_levelingFilter.f(signal) * m_audioParameters.volume;
-    int r_int = std::lround(v_leveled);
+    return m_levelingFilter.f(signal) * m_audioParameters.volume;
+}
+
+int16_t Synthesizer::renderAudio(int inputSample) {
+    int r_int = std::lround(renderAudioSample(inputSample));
     if (r_int > INT16_MAX) {
         r_int = INT16_MAX;
     }

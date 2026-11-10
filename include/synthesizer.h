@@ -14,6 +14,7 @@
 #include <mutex>
 #include <atomic>
 #include <condition_variable>
+#include <vector>
 
 class Synthesizer {
     public:
@@ -78,6 +79,11 @@ class Synthesizer {
         void audioRenderingThread();
         void renderAudio();
 
+        // Renders all pending input on the calling thread and appends it to
+        // target as unclipped samples (int16 scale). For offline use only;
+        // the audio rendering thread must not be running.
+        void renderAudioOffline(std::vector<float> &target);
+
         double getLatency() const;
 
         int inputDelta(int s1, int s0) const;
@@ -87,6 +93,7 @@ class Synthesizer {
         double getInputSampleRate() const { return m_inputSampleRate; }
 
         int16_t renderAudio(int inputOffset);
+        float renderAudioSample(int inputOffset);
 
         double getLevelerGain();
         AudioParameters getAudioParameters();
