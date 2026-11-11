@@ -42,9 +42,16 @@ public:
         Transmission *transmission,
         const Settings &settings);
 
-    // Starts the engine from rest and lets it settle into an idle. The startup
-    // clip ends on the exact sample where the idle loop begins.
-    bool recordStartup(Clip *startup, Clip *idle);
+    // Starts the engine from rest and measures the speed that it idles at.
+    // This takes as long as the engine needs to stop drifting, so it is meant
+    // to be run on a copy of the engine that is not used for anything else.
+    bool measureIdle(double *idleRpm);
+
+    // Starts the engine from rest and, once it has settled, eases it to a
+    // fixed speed and speed control (throttle) setting to record the loop
+    // that the startup sound runs into. The startup clip ends on the exact
+    // sample where the loop begins.
+    bool recordStartup(double rpm, double speedControl, Clip *startup, Clip *loop);
 
     // Holds the engine at a fixed speed and speed control (throttle) setting.
     bool recordLoop(double rpm, double speedControl, Clip *loop);
@@ -52,11 +59,14 @@ public:
     const std::string &getError() const { return m_error; }
 
 private:
+    bool startEngine();
     void beginRecording();
+    void holdSpeed(double rpm, double speedControl);
     void simulateBlock();
     void simulate(double duration);
     double recordedTime() const;
     bool isRunningAbove(double rpm, int cycles) const;
+    bool measureRpm(double start, double *rpm) const;
     bool recordLoopRegion(size_t minStart, Clip *loop, LoopBuilder::Region *region);
 
 private:

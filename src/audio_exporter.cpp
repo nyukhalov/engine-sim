@@ -6,6 +6,7 @@
 #include "../include/units.h"
 #include "../include/wav_file.h"
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -14,6 +15,18 @@ namespace {
     // Simulated time per synthesizer block. Kept short so that the engine
     // speed is checked often while waiting for it to start.
     constexpr double BlockLength = 0.01;
+
+    // The idle speed is measured once the average speed over a window of
+    // this length [s] is this close to that over the window before it. The
+    // measurement is given up on after a number of windows.
+    constexpr double IdleWindow = 2.0;
+    constexpr double IdleTolerance = 0.02;
+    constexpr int MaxIdleWindows = 15;
+
+    // Time over which a started engine is brought to the speed of the loop
+    // that follows, and time it is held there before the loop begins [s]
+    constexpr double EaseTime = 0.5;
+    constexpr double HoldTime = 0.5;
 
 } /* namespace */
 
@@ -72,7 +85,98 @@ bool AudioExporter::initialize(
     return true;
 }
 
-bool AudioExporter::recordStartup(Clip *startup, Clip *idle) {
+bool AudioExporter::measureIdle(double *idleRpm) {
+    if (!startEngine()) return false;
+
+    // Engines can take several seconds to arrive at their idle speed, can
+    // overshoot it on the way and never hold it exactly. Compare the average
+    // speed of one window to the next until it stops changing.
+    double previous = 0;
+    for (int i = 0; i < MaxIdleWindows; ++i) {
+        const double start = recordedTime() * SampleRate;
+        simulate(IdleWindow);
+
+        double rpm;
+        if (!measureRpm(start, &rpm)) {
+            m_error = "engine stalled while idling";
+            return false;
+        }
+
+        if (i > 0 && std::abs(rpm - previous) < IdleTolerance * rpm) {
+            *idleRpm = 0.5 * (previous + rpm);
+            return true;
+        }
+
+        previous = rpm;
+    }
+
+    // Still drifting, the latest speed is the best guess
+    *idleRpm = previous;
+
+    return true;
+}
+
+bool AudioExporter::recordStartup(double rpm, double speedControl, Clip *startup, Clip *loop) {
+    if (!startEngine()) return false;
+
+    // Hand the engine over to the dyno at the speed that it is running at
+    // and ease it to the speed of the loop from there, a jump in speed would
+    // be audible. The recording keeps going, it holds everything since the
+    // starter was engaged.
+    double from = m_engine->getRpm();
+    if (m_cycleStarts.size() >= 2) {
+        measureRpm(m_cycleStarts[m_cycleStarts.size() - 2], &from);
+    }
+
+    const double start = recordedTime();
+    for (double s = 0; s < 1; s = (recordedTime() - start) / EaseTime) {
+        holdSpeed(from + s * (rpm - from), speedControl);
+        simulateBlock();
+    }
+
+    holdSpeed(rpm, speedControl);
+    simulate(HoldTime);
+
+    LoopBuilder::Region region;
+    if (!recordLoopRegion((size_t)std::llround(recordedTime() * SampleRate), loop, &region)) {
+        m_error = "engine is not turning";
+        return false;
+    }
+
+    *startup = Clip();
+    startup->samples.assign(m_recording.begin(), m_recording.begin() + region.start);
+
+    return true;
+}
+
+bool AudioExporter::recordLoop(double rpm, double speedControl, Clip *loop) {
+    // The dyno holds the engine in whichever direction it is already turning.
+    // Make sure that this is the direction in which the starter turns it, the
+    // engine might be at rest if it could not be started.
+    const double direction = (m_simulator->m_starterMotor.m_rotationSpeed < 0) ? -1.0 : 1.0;
+    for (int i = 0; i < m_engine->getCrankshaftCount(); ++i) {
+        atg_scs::RigidBody &body = m_engine->getCrankshaft(i)->m_body;
+        if (body.v_theta * direction <= 0) {
+            body.v_theta = direction * units::rpm(10.0);
+        }
+    }
+
+    holdSpeed(rpm, speedControl);
+    simulate(m_settings.settleTime);
+    beginRecording();
+
+    const size_t crossfade = (size_t)std::llround(m_settings.crossfadeLength * SampleRate);
+
+    LoopBuilder::Region region;
+    if (!recordLoopRegion(crossfade, loop, &region)) {
+        m_error = "engine is not turning";
+        return false;
+    }
+
+    return true;
+}
+
+bool AudioExporter::startEngine() {
     const double starterRpm = units::toRpm(m_engine->getStarterSpeed());
 
     m_engine->getIgnitionModule()->m_enabled = true;
@@ -104,49 +208,16 @@ bool AudioExporter::recordStartup(Clip *startup, Clip *idle) {
         return false;
     }
 
-    LoopBuilder::Region region;
-    if (!recordLoopRegion(m_recording.size(), idle, &region)) {
-        m_error = "engine stalled while idling";
-        return false;
-    }
-
-    *startup = Clip();
-    startup->samples.assign(m_recording.begin(), m_recording.begin() + region.start);
-
     return true;
 }
 
-bool AudioExporter::recordLoop(double rpm, double speedControl, Clip *loop) {
-    // The dyno holds the engine in whichever direction it is already turning.
-    // Make sure that this is the direction in which the starter turns it, the
-    // engine might be at rest if it could not be started.
-    const double direction = (m_simulator->m_starterMotor.m_rotationSpeed < 0) ? -1.0 : 1.0;
-    for (int i = 0; i < m_engine->getCrankshaftCount(); ++i) {
-        atg_scs::RigidBody &body = m_engine->getCrankshaft(i)->m_body;
-        if (body.v_theta * direction <= 0) {
-            body.v_theta = direction * units::rpm(10.0);
-        }
-    }
-
+void AudioExporter::holdSpeed(double rpm, double speedControl) {
     m_engine->getIgnitionModule()->m_enabled = true;
     m_engine->setSpeedControl(speedControl);
     m_simulator->m_dyno.m_rotationSpeed = units::rpm(rpm);
     m_simulator->m_dyno.m_enabled = true;
     m_simulator->m_dyno.m_hold = true;
     m_simulator->m_starterMotor.m_enabled = false;
-
-    simulate(m_settings.settleTime);
-    beginRecording();
-
-    const size_t crossfade = (size_t)std::llround(m_settings.crossfadeLength * SampleRate);
-
-    LoopBuilder::Region region;
-    if (!recordLoopRegion(crossfade, loop, &region)) {
-        m_error = "engine is not turning";
-        return false;
-    }
-
-    return true;
 }
 
 void AudioExporter::beginRecording() {
@@ -204,6 +275,23 @@ bool AudioExporter::isRunningAbove(double rpm, int cycles) const {
         const double period = (m_cycleStarts[i] - m_cycleStarts[i - 1]) / SampleRate;
         if (2 * 60 / period < rpm) return false;
     }
+
+    return true;
+}
+
+bool AudioExporter::measureRpm(double start, double *rpm) const {
+    const size_t n = m_cycleStarts.size();
+
+    size_t first = 0;
+    while (first < n && m_cycleStarts[first] < start) ++first;
+
+    if (first + 1 >= n) return false;
+
+    // One cycle is two revolutions of the crankshaft
+    const double duration = (m_cycleStarts[n - 1] - m_cycleStarts[first]) / SampleRate;
+    if (duration <= 0) return false;
+
+    *rpm = (n - 1 - first) * 2 * 60 / duration;
 
     return true;
 }

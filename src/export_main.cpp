@@ -22,6 +22,18 @@ namespace {
     // Peak level of the loudest clip relative to full scale (-1 dBFS)
     constexpr double PeakLevel = 0.891;
 
+    // The slowest loop is exported at the idle speed rounded up to a multiple
+    // of this [RPM]
+    constexpr double IdleRpmStep = 50.0;
+
+    // An idle speed that exceeds a multiple of IdleRpmStep by less than this
+    // fraction is not rounded up. An engine that is governed to idle at 600
+    // RPM is measured at a fraction of a percent above or below it.
+    constexpr double IdleRpmTolerance = 0.005;
+
+    // Seed of the random numbers used by the simulation
+    constexpr unsigned int RandomSeed = 1;
+
     struct Options {
         std::string engine;
         std::string script;
@@ -35,6 +47,7 @@ namespace {
     struct ExportedClip {
         std::string filename;
         std::string type;
+        std::string next;           // Loop that a startup clip runs into
         double targetRpm = 0.0;
         double throttle = 0.0;
         size_t phaseShift = 0;      // [samples]
@@ -45,16 +58,17 @@ namespace {
         std::printf(
             "Usage: engine-sim-export --engine <engine.mr> [options]\n"
             "\n"
-            "Renders the sound of an engine to WAV files: a startup sound, an idle loop\n"
-            "and one seamless loop for each RPM and throttle position.\n"
+            "Renders the sound of an engine to WAV files: a startup sound and one seamless\n"
+            "loop for each RPM and throttle position. The slowest loop is exported at the\n"
+            "idle speed of the engine rounded up to 50 RPM, the startup sound runs into it.\n"
             "\n"
             "  --engine <file>       engine script that defines main(),\n"
             "                        ex. assets/engines/atg-video-2/01_subaru_ej25_eh.mr\n"
             "  --script <file>       complete script that calls main() itself, ex.\n"
             "                        assets/main.mr (alternative to --engine)\n"
             "  --out <dir>           output directory (default: export)\n"
-            "  --rpm <list>          speeds to export, ex. 1000,2000,3000\n"
-            "                        (default: 1000 to the redline in steps of 1000)\n"
+            "  --rpm <list>          speeds above idle to export, ex. 1000,2000,3000\n"
+            "                        (default: every 1000 up to the redline)\n"
             "  --throttle <list>     throttle positions from 0 to 1 to export at each\n"
             "                        speed (default: 1,0)\n"
             "  --loop-seconds <s>    approximate length of each loop (default: 3)\n"
@@ -228,26 +242,21 @@ namespace {
     }
 
     // Lines up every loop with the loops that a game will mix it with: the
-    // ones closest to it in RPM and in throttle position. The idle loop is
+    // ones closest to it in RPM and in throttle position. The first loop is
     // not moved because the startup sound runs into it.
     void alignLoops(std::vector<ExportedClip> *clips) {
         std::vector<ExportedClip *> loops;
         for (ExportedClip &exported : *clips) {
-            if (exported.type == "idle") loops.push_back(&exported);
-        }
-
-        const size_t idleCount = loops.size();
-        for (ExportedClip &exported : *clips) {
-            if (exported.type == "rpm") loops.push_back(&exported);
+            if (exported.clip.looped) loops.push_back(&exported);
         }
 
         std::vector<LoopAligner::Link> links;
-        for (size_t i = idleCount; i < loops.size(); ++i) {
+        for (size_t i = 0; i < loops.size(); ++i) {
             const ExportedClip &loop = *loops[i];
 
             // The next loop up in RPM and the next one up in throttle
             size_t nextRpm = loops.size(), nextThrottle = loops.size();
-            for (size_t j = idleCount; j < loops.size(); ++j) {
+            for (size_t j = 0; j < loops.size(); ++j) {
                 const ExportedClip &other = *loops[j];
 
                 if (other.throttle == loop.throttle && other.targetRpm > loop.targetRpm) {
@@ -265,25 +274,6 @@ namespace {
 
             if (nextRpm != loops.size()) links.push_back({ i, nextRpm });
             if (nextThrottle != loops.size()) links.push_back({ i, nextThrottle });
-        }
-
-        // The idle loop is mixed with the loops closest to the idle speed
-        for (size_t i = 0; i < idleCount; ++i) {
-            const double idleRpm = loops[i]->clip.rpm;
-
-            for (size_t j = idleCount; j < loops.size(); ++j) {
-                bool closest = true;
-                for (size_t k = idleCount; k < loops.size(); ++k) {
-                    if (loops[k]->throttle == loops[j]->throttle
-                        && std::abs(loops[k]->targetRpm - idleRpm)
-                            < std::abs(loops[j]->targetRpm - idleRpm))
-                    {
-                        closest = false;
-                    }
-                }
-
-                if (closest) links.push_back({ i, j });
-            }
         }
 
         if (links.empty()) return;
@@ -306,6 +296,33 @@ namespace {
             alignment.correlationAfter);
     }
 
+    ExportedClip createLoop(double rpm, double throttle) {
+        char filename[128];
+        std::snprintf(
+            filename,
+            sizeof(filename),
+            "rpm_%05d_throttle_%03d.wav",
+            (int)std::lround(rpm),
+            (int)std::lround(throttle * 100));
+
+        ExportedClip loop;
+        loop.filename = filename;
+        loop.type = "rpm";
+        loop.targetRpm = rpm;
+        loop.throttle = throttle;
+
+        return loop;
+    }
+
+    void printLoop(const ExportedClip &loop) {
+        std::printf(
+            "  %s: %.2f s, %d cycles at %.1f RPM\n",
+            loop.filename.c_str(),
+            (double)loop.clip.samples.size() / AudioExporter::SampleRate,
+            loop.clip.cycles,
+            loop.clip.rpm);
+    }
+
     std::string jsonString(const std::string &s) {
         std::string result = "\"";
         for (const char c : s) {
@@ -325,13 +342,19 @@ namespace {
     bool writeManifest(
         const std::string &filename,
         const std::string &engineName,
+        double idleRpm,
         double gain,
         const std::vector<ExportedClip> &clips)
     {
         std::ofstream file(filename);
         file << "{\n"
-            << "  \"engine\": " << jsonString(engineName) << ",\n"
-            << "  \"sample_rate\": " << AudioExporter::SampleRate << ",\n"
+            << "  \"engine\": " << jsonString(engineName) << ",\n";
+
+        if (idleRpm > 0) {
+            file << "  \"idle_rpm\": " << formatNumber(idleRpm, 2) << ",\n";
+        }
+
+        file << "  \"sample_rate\": " << AudioExporter::SampleRate << ",\n"
             << "  \"channels\": 1,\n"
             << "  \"bits_per_sample\": 16,\n"
             << "  \"clips\": [\n";
@@ -354,12 +377,13 @@ namespace {
                 << "      \"type\": " << jsonString(exported.type) << ",\n"
                 << "      \"loop\": " << (clip.looped ? "true" : "false") << ",\n";
 
-            if (clip.looped) {
-                if (exported.type == "rpm") {
-                    file << "      \"target_rpm\": " << formatNumber(exported.targetRpm, 1) << ",\n";
-                }
+            if (!exported.next.empty()) {
+                file << "      \"next\": " << jsonString(exported.next) << ",\n";
+            }
 
-                file << "      \"rpm\": " << formatNumber(clip.rpm, 2) << ",\n"
+            if (clip.looped) {
+                file << "      \"target_rpm\": " << formatNumber(exported.targetRpm, 1) << ",\n"
+                    << "      \"rpm\": " << formatNumber(clip.rpm, 2) << ",\n"
                     << "      \"throttle\": " << formatNumber(exported.throttle, 3) << ",\n"
                     << "      \"cycles\": " << clip.cycles << ",\n"
                     << "      \"crossfade_samples\": " << clip.crossfadeLength << ",\n"
@@ -409,63 +433,106 @@ int main(int argc, char **argv) {
         }
     }
 
+    bool complete = true;
+
+    // The idle speed is measured on a copy of the engine. The startup sound
+    // ends at the slowest loop, so its speed has to be known before the
+    // engine that is recorded is started for the first and only time.
+    //
+    // Combustion is randomized and some engines only just catch. Both engines
+    // are given the same random numbers so that they start the same way.
+    double idleRpm = 0;
+    {
+        es_script::Compiler::Output copy;
+        if (!loadScript(options, &copy)) return 1;
+
+        std::srand(RandomSeed);
+
+        AudioExporter idleExporter;
+        if (!idleExporter.initialize(copy.engine, copy.vehicle, copy.transmission, options.settings)) {
+            std::fprintf(stderr, "Error: %s\n", idleExporter.getError().c_str());
+            return 1;
+        }
+
+        if (!idleExporter.measureIdle(&idleRpm)) {
+            std::fprintf(
+                stderr,
+                "  startup: skipped and idle speed unknown, %s\n",
+                idleExporter.getError().c_str());
+            complete = false;
+        }
+    }
+
+    // The slowest loop takes the place of an idle loop
+    double startupRpm = 0;
+    if (idleRpm > 0) {
+        startupRpm = std::ceil(idleRpm * (1 - IdleRpmTolerance) / IdleRpmStep) * IdleRpmStep;
+        std::printf("  idle: %.0f RPM, slowest loop at %.0f RPM\n", idleRpm, startupRpm);
+
+        std::vector<double> rpms = { startupRpm };
+        for (const double rpm : options.rpm) {
+            if (rpm > startupRpm) rpms.push_back(rpm);
+            else if (rpm < startupRpm) std::printf("  %.0f RPM: skipped, below idle\n", rpm);
+        }
+
+        options.rpm = rpms;
+    }
+
+    std::srand(RandomSeed);
+
     AudioExporter exporter;
     if (!exporter.initialize(engine, script.vehicle, script.transmission, options.settings)) {
         std::fprintf(stderr, "Error: %s\n", exporter.getError().c_str());
         return 1;
     }
 
-    bool complete = true;
     std::vector<ExportedClip> clips;
 
-    ExportedClip startup, idle;
-    startup.filename = "startup.wav";
-    startup.type = "startup";
-    idle.filename = "idle.wav";
-    idle.type = "idle";
+    // The startup sound runs into the loop that is closest to an idle: the
+    // slowest one with the throttle closed as far as it is exported
+    const double startupThrottle = *std::min_element(options.throttle.begin(), options.throttle.end());
 
-    if (exporter.recordStartup(&startup.clip, &idle.clip)) {
-        std::printf(
-            "  startup: %.2f s, then idle at %.0f RPM\n",
-            (double)startup.clip.samples.size() / AudioExporter::SampleRate,
-            idle.clip.rpm);
+    bool startupRecorded = false;
+    if (idleRpm > 0) {
+        ExportedClip startup, loop = createLoop(startupRpm, startupThrottle);
+        startup.filename = "startup.wav";
+        startup.type = "startup";
+        startup.next = loop.filename;
 
-        clips.push_back(std::move(startup));
-        clips.push_back(std::move(idle));
-    }
-    else {
-        std::fprintf(stderr, "  startup: skipped, %s\n", exporter.getError().c_str());
-        complete = false;
+        startupRecorded = exporter.recordStartup(startupRpm, startupThrottle, &startup.clip, &loop.clip);
+        if (startupRecorded) {
+            std::printf(
+                "  %s: %.2f s, runs into %s\n",
+                startup.filename.c_str(),
+                (double)startup.clip.samples.size() / AudioExporter::SampleRate,
+                loop.filename.c_str());
+            printLoop(loop);
+
+            clips.push_back(std::move(startup));
+            clips.push_back(std::move(loop));
+        }
+        else {
+            std::fprintf(stderr, "  startup: skipped, %s\n", exporter.getError().c_str());
+            complete = false;
+        }
     }
 
     for (const double rpm : options.rpm) {
         for (const double throttle : options.throttle) {
-            char filename[128];
-            std::snprintf(
-                filename,
-                sizeof(filename),
-                "rpm_%05d_throttle_%03d.wav",
-                (int)std::lround(rpm),
-                (int)std::lround(throttle * 100));
+            // Recorded together with the startup sound
+            if (startupRecorded && rpm == startupRpm && throttle == startupThrottle) continue;
 
-            ExportedClip loop;
-            loop.filename = filename;
-            loop.type = "rpm";
-            loop.targetRpm = rpm;
-            loop.throttle = throttle;
-
+            ExportedClip loop = createLoop(rpm, throttle);
             if (exporter.recordLoop(rpm, throttle, &loop.clip)) {
-                std::printf(
-                    "  %s: %.2f s, %d cycles at %.1f RPM\n",
-                    filename,
-                    (double)loop.clip.samples.size() / AudioExporter::SampleRate,
-                    loop.clip.cycles,
-                    loop.clip.rpm);
-
+                printLoop(loop);
                 clips.push_back(std::move(loop));
             }
             else {
-                std::fprintf(stderr, "  %s: skipped, %s\n", filename, exporter.getError().c_str());
+                std::fprintf(
+                    stderr,
+                    "  %s: skipped, %s\n",
+                    loop.filename.c_str(),
+                    exporter.getError().c_str());
                 complete = false;
             }
         }
@@ -479,7 +546,7 @@ int main(int argc, char **argv) {
     alignLoops(&clips);
 
     // Every clip gets the same gain so that their relative loudness, and the
-    // transition from the startup sound into the idle loop, is preserved.
+    // transition from the startup sound into the first loop, is preserved.
     float peak = 0;
     for (const ExportedClip &exported : clips) {
         for (const float sample : exported.clip.samples) {
@@ -506,7 +573,7 @@ int main(int argc, char **argv) {
     }
 
     const std::string manifest = (fs::path(options.output) / "manifest.json").string();
-    if (!writeManifest(manifest, engine->getName(), gain, clips)) {
+    if (!writeManifest(manifest, engine->getName(), idleRpm, gain, clips)) {
         std::fprintf(stderr, "Could not write %s\n", manifest.c_str());
         return 1;
     }

@@ -85,7 +85,7 @@ If these steps are successful, a Visual Studio solution will be generated in ```
 
 ## Exporting engine audio for games
 
-`engine-sim-export` is a command line tool that runs an engine without the GUI and writes its sound to WAV files that a game can play back: a startup sound, an idle loop and one loop for each RPM and throttle position.
+`engine-sim-export` is a command line tool that runs an engine without the GUI and writes its sound to WAV files that a game can play back: a startup sound and one loop for each RPM and throttle position.
 
 ```
 engine-sim-export --engine assets/engines/atg-video-2/01_subaru_ej25_eh.mr --out export --rpm 1000,2000,3000,4000,5000,6000 --throttle 1,0
@@ -95,10 +95,11 @@ Run it without arguments to see every option. The output directory will contain:
 
 | File | Contents |
 |---|---|
-| `startup.wav` | The engine being started. It ends on the exact sample where `idle.wav` begins, so play `idle.wav` right after it. |
-| `idle.wav` | Loop of the engine idling. |
+| `startup.wav` | The engine being started. It ends on the exact sample where the slowest loop at the lowest throttle position begins, ex. `rpm_00800_throttle_000.wav`, so play that loop right after it. |
 | `rpm_<rpm>_throttle_<percent>.wav` | Loop of the engine held at a fixed speed by the dyno, ex. `rpm_03000_throttle_100.wav`. |
-| `manifest.json` | The measured RPM, throttle, length and loudness of each clip. |
+| `manifest.json` | The idle speed of the engine, the loop that `startup.wav` runs into (`next`) and the measured RPM, throttle, length and loudness of each clip. |
+
+There is no separate idle loop. The exporter measures the speed that the engine idles at, rounds it up to a multiple of 50 RPM and exports the slowest loops at that speed, ex. at 800 RPM for an engine that idles at 768 RPM. An idle that is less than 0.5% above a multiple of 50 RPM is not rounded up, so an engine governed to 600 RPM gets its slowest loops at 600 RPM. Speeds passed with `--rpm` that are below the slowest loop are skipped.
 
 All loops repeat seamlessly: they contain a whole number of engine cycles and their end is crossfaded into the audio that precedes their start. Every file is 16-bit mono at 44.1 kHz and shares the same gain, so the clips keep their loudness relative to each other. To drive them in a game, crossfade between the two loops closest to the current RPM (and between throttle positions) while pitching each one by `current RPM / loop RPM`.
 
