@@ -102,6 +102,8 @@ Run it without arguments to see every option. The output directory will contain:
 
 All loops repeat seamlessly: they contain a whole number of engine cycles and their end is crossfaded into the audio that precedes their start. Every file is 16-bit mono at 44.1 kHz and shares the same gain, so the clips keep their loudness relative to each other. To drive them in a game, crossfade between the two loops closest to the current RPM (and between throttle positions) while pitching each one by `current RPM / loop RPM`.
 
+The loops are in phase with each other: each one is shifted so that it lines up with its neighbours in RPM and throttle and reinforces them when they are mixed. This only holds while the loops are played in sync. Start all of them together on their first sample and keep them running, muted when they are not needed, or keep track of how many engine cycles have been played (`RPM / 120` per second) and place each loop at `(cycles played mod loop cycles) * loop samples / loop cycles`. The number of cycles and samples of each loop is in `manifest.json`. Loops that are close in RPM blend better than loops that are far apart, so export more speeds if a transition sounds hollow.
+
 `--engine` expects a script that defines `main()` like the ones in `assets/engines/atg-video-2`. Scripts that call `main()` themselves, like `assets/main.mr`, can be passed with `--script` instead.
 
 ### Building the exporter

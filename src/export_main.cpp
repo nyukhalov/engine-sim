@@ -1,5 +1,6 @@
 #include "../include/audio_exporter.h"
 
+#include "../include/loop_aligner.h"
 #include "../include/units.h"
 #include "../include/wav_file.h"
 
@@ -36,6 +37,7 @@ namespace {
         std::string type;
         double targetRpm = 0.0;
         double throttle = 0.0;
+        size_t phaseShift = 0;      // [samples]
         AudioExporter::Clip clip;
     };
 
@@ -225,6 +227,85 @@ namespace {
         return true;
     }
 
+    // Lines up every loop with the loops that a game will mix it with: the
+    // ones closest to it in RPM and in throttle position. The idle loop is
+    // not moved because the startup sound runs into it.
+    void alignLoops(std::vector<ExportedClip> *clips) {
+        std::vector<ExportedClip *> loops;
+        for (ExportedClip &exported : *clips) {
+            if (exported.type == "idle") loops.push_back(&exported);
+        }
+
+        const size_t idleCount = loops.size();
+        for (ExportedClip &exported : *clips) {
+            if (exported.type == "rpm") loops.push_back(&exported);
+        }
+
+        std::vector<LoopAligner::Link> links;
+        for (size_t i = idleCount; i < loops.size(); ++i) {
+            const ExportedClip &loop = *loops[i];
+
+            // The next loop up in RPM and the next one up in throttle
+            size_t nextRpm = loops.size(), nextThrottle = loops.size();
+            for (size_t j = idleCount; j < loops.size(); ++j) {
+                const ExportedClip &other = *loops[j];
+
+                if (other.throttle == loop.throttle && other.targetRpm > loop.targetRpm) {
+                    if (nextRpm == loops.size() || other.targetRpm < loops[nextRpm]->targetRpm) {
+                        nextRpm = j;
+                    }
+                }
+
+                if (other.targetRpm == loop.targetRpm && other.throttle > loop.throttle) {
+                    if (nextThrottle == loops.size() || other.throttle < loops[nextThrottle]->throttle) {
+                        nextThrottle = j;
+                    }
+                }
+            }
+
+            if (nextRpm != loops.size()) links.push_back({ i, nextRpm });
+            if (nextThrottle != loops.size()) links.push_back({ i, nextThrottle });
+        }
+
+        // The idle loop is mixed with the loops closest to the idle speed
+        for (size_t i = 0; i < idleCount; ++i) {
+            const double idleRpm = loops[i]->clip.rpm;
+
+            for (size_t j = idleCount; j < loops.size(); ++j) {
+                bool closest = true;
+                for (size_t k = idleCount; k < loops.size(); ++k) {
+                    if (loops[k]->throttle == loops[j]->throttle
+                        && std::abs(loops[k]->targetRpm - idleRpm)
+                            < std::abs(loops[j]->targetRpm - idleRpm))
+                    {
+                        closest = false;
+                    }
+                }
+
+                if (closest) links.push_back({ i, j });
+            }
+        }
+
+        if (links.empty()) return;
+
+        std::vector<std::vector<float>> profiles;
+        for (const ExportedClip *loop : loops) {
+            profiles.push_back(LoopAligner::cycleProfile(loop->clip.samples, loop->clip.cycles));
+        }
+
+        const LoopAligner::Alignment alignment = LoopAligner::align(profiles, links);
+        for (size_t i = 0; i < loops.size(); ++i) {
+            AudioExporter::Clip &clip = loops[i]->clip;
+            loops[i]->phaseShift = LoopAligner::shift(&clip.samples, clip.cycles, alignment.shifts[i]);
+        }
+
+        std::printf(
+            "Aligned the phase of %zu loops, similarity of neighbouring loops: %.2f -> %.2f\n",
+            loops.size(),
+            alignment.correlationBefore,
+            alignment.correlationAfter);
+    }
+
     std::string jsonString(const std::string &s) {
         std::string result = "\"";
         for (const char c : s) {
@@ -282,7 +363,8 @@ namespace {
                     << "      \"throttle\": " << formatNumber(exported.throttle, 3) << ",\n"
                     << "      \"cycles\": " << clip.cycles << ",\n"
                     << "      \"crossfade_samples\": " << clip.crossfadeLength << ",\n"
-                    << "      \"seam_correlation\": " << formatNumber(clip.seamCorrelation, 3) << ",\n";
+                    << "      \"seam_correlation\": " << formatNumber(clip.seamCorrelation, 3) << ",\n"
+                    << "      \"phase_shift_samples\": " << exported.phaseShift << ",\n";
             }
 
             file << "      \"samples\": " << clip.samples.size() << ",\n"
@@ -393,6 +475,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "Nothing was exported\n");
         return 1;
     }
+
+    alignLoops(&clips);
 
     // Every clip gets the same gain so that their relative loudness, and the
     // transition from the startup sound into the idle loop, is preserved.

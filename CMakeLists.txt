@@ -132,6 +132,7 @@ add_library(engine-sim STATIC
     src/intake.cpp
     src/jitter_filter.cpp
     src/leveling_filter.cpp
+    src/loop_aligner.cpp
     src/loop_builder.cpp
     src/low_pass_filter.cpp
     src/part.cpp
@@ -178,6 +179,7 @@ add_library(engine-sim STATIC
     include/intake.h
     include/jitter_filter.h
     include/leveling_filter.h
+    include/loop_aligner.h
     include/loop_builder.h
     include/low_pass_filter.h
     include/part.h
@@ -397,6 +399,7 @@ add_executable(engine-sim-test
     # Source files
     test/gas_system_tests.cpp
     test/function_test.cpp
+    test/loop_aligner_tests.cpp
     test/loop_builder_tests.cpp
     test/synthesizer_tests.cpp
 )
