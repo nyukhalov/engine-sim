@@ -4,6 +4,24 @@ option(DTV "Enable video output" OFF)
 option(PIRANHA_ENABLED "Enable scripting input" ON)
 option(DISCORD_ENABLED "Enable Discord Rich Presence" ON)
 
+# The GUI application depends on DirectX and only builds on Windows. Everything
+# else (the simulator, the scripting language and the audio exporter) is portable.
+if (WIN32)
+    option(GUI_ENABLED "Build the GUI application" ON)
+else ()
+    set(GUI_ENABLED OFF)
+endif ()
+
+if (NOT GUI_ENABLED)
+    set(DTV OFF)
+    set(DISCORD_ENABLED OFF)
+endif ()
+
+if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    # The simulation is far too slow to be useful without optimizations
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif ()
+
 if (DTV)
     add_compile_definitions(ATG_ENGINE_SIM_VIDEO_CAPTURE)
 endif (DTV)
@@ -24,8 +42,50 @@ project(engine-sim)
 
 set(CMAKE_CXX_STANDARD 17)
 
+if (NOT MSVC)
+    add_compile_definitions(__forceinline=inline)
+
+    # Fixes for code in the submodules that only compiles with MSVC
+    find_package(Git REQUIRED)
+    function(apply_submodule_patch submodule)
+        set(directory ${PROJECT_SOURCE_DIR}/dependencies/submodules/${submodule})
+        set(patch ${PROJECT_SOURCE_DIR}/patches/${submodule}-portability.patch)
+
+        execute_process(
+            COMMAND ${GIT_EXECUTABLE} apply --reverse --check ${patch}
+            WORKING_DIRECTORY ${directory}
+            RESULT_VARIABLE not_applied
+            OUTPUT_QUIET ERROR_QUIET)
+        if (not_applied)
+            execute_process(
+                COMMAND ${GIT_EXECUTABLE} apply ${patch}
+                WORKING_DIRECTORY ${directory}
+                RESULT_VARIABLE failed)
+            if (failed)
+                message(FATAL_ERROR "Could not apply ${patch}")
+            endif ()
+            message(STATUS "Applied ${patch}")
+        endif ()
+    endfunction()
+
+    apply_submodule_patch(piranha)
+    apply_submodule_patch(simple-2d-constraint-solver)
+endif ()
+
+if (APPLE AND NOT BISON_EXECUTABLE)
+    # The Bison that ships with macOS is too old and Homebrew does not put its own on the PATH
+    find_program(BISON_EXECUTABLE bison
+        PATHS /opt/homebrew/opt/bison/bin /usr/local/opt/bison/bin
+        NO_DEFAULT_PATH)
+endif ()
+
 # ========================================================
 # GTEST
+
+# The pinned googletest asks for a CMake version that CMake 4 refuses by default
+if (NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
+    set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+endif ()
 
 include(FetchContent)
 FetchContent_Declare(
@@ -72,6 +132,8 @@ add_library(engine-sim STATIC
     src/intake.cpp
     src/jitter_filter.cpp
     src/leveling_filter.cpp
+    src/loop_aligner.cpp
+    src/loop_builder.cpp
     src/low_pass_filter.cpp
     src/part.cpp
     src/piston.cpp
@@ -87,6 +149,7 @@ add_library(engine-sim STATIC
     src/vehicle.cpp
     src/vehicle_drag_constraint.cpp
     src/vtec_valvetrain.cpp
+    src/wav_file.cpp
 
     # Include files
     include/audio_buffer.h
@@ -116,6 +179,8 @@ add_library(engine-sim STATIC
     include/intake.h
     include/jitter_filter.h
     include/leveling_filter.h
+    include/loop_aligner.h
+    include/loop_builder.h
     include/low_pass_filter.h
     include/part.h
     include/piston.h
@@ -132,12 +197,17 @@ add_library(engine-sim STATIC
     include/vehicle.h
     include/vehicle_drag_constraint.h
     include/vtec_valvetrain.h
+    include/wav_file.h
 )
 
 target_link_libraries(engine-sim
     simple-2d-constraint-solver
-    csv-io
-    delta-basic)
+    csv-io)
+
+if (GUI_ENABLED)
+    target_link_libraries(engine-sim
+        delta-basic)
+endif (GUI_ENABLED)
 
 target_include_directories(engine-sim
     PUBLIC dependencies/submodules)
@@ -189,6 +259,22 @@ if (PIRANHA_ENABLED)
     target_link_libraries(engine-sim-script-interpreter
         csv-io
         piranha)
+
+    add_executable(engine-sim-export
+        # Source files
+        src/audio_exporter.cpp
+        src/export_main.cpp
+
+        # Include files
+        include/audio_exporter.h
+    )
+
+    target_link_libraries(engine-sim-export
+        engine-sim
+        engine-sim-script-interpreter)
+
+    target_include_directories(engine-sim-export
+        PUBLIC dependencies/submodules)
 endif (PIRANHA_ENABLED)
 
 if (DISCORD_ENABLED)
@@ -202,6 +288,8 @@ if (DISCORD_ENABLED)
         dependencies/discord/discord_rpc.h
     )
 endif (DISCORD_ENABLED)
+
+if (GUI_ENABLED)
 
 add_executable(engine-sim-app WIN32
     # Source files
@@ -299,6 +387,8 @@ endif (DISCORD_ENABLED)
 target_include_directories(engine-sim-app
     PUBLIC dependencies/submodules)
 
+endif (GUI_ENABLED)
+
 add_subdirectory(dependencies)
 
 # GTEST
@@ -309,6 +399,8 @@ add_executable(engine-sim-test
     # Source files
     test/gas_system_tests.cpp
     test/function_test.cpp
+    test/loop_aligner_tests.cpp
+    test/loop_builder_tests.cpp
     test/synthesizer_tests.cpp
 )
 

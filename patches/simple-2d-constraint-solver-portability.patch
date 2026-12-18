@@ -1,0 +1,12 @@
+diff --git a/include/sparse_matrix.h b/include/sparse_matrix.h
+index c8875c6..31c7dcb 100644
+--- a/include/sparse_matrix.h
++++ b/include/sparse_matrix.h
+@@ -2,6 +2,7 @@
+ #define ATG_SIMPLE_2D_CONSTRAINT_SOLVER_SPARSE_MATRIX_H
+ 
+ #include <assert.h>
++#include "matrix.h"
+ #include <stdint.h>
+ #include <string.h>
+ 
